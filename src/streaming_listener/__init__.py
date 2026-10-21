@@ -8,7 +8,8 @@ The two things you need from this package:
     spark.streams.addListener(listener)
 
 Every streaming query running in that Spark session will then have its
-``onQueryStarted`` / ``onQueryProgress`` / ``onQueryTerminated`` events written
+``onQueryStarted`` / ``onQueryProgress`` / ``onQueryIdle`` / ``onQueryTerminated``
+events written
 to a single Delta table in Unity Catalog, with sink/source/duration/custom
 observation payloads landing in ``variant`` columns.
 """

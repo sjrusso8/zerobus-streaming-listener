@@ -11,6 +11,7 @@ from typing import Any
 
 from pyspark.sql import Row
 from pyspark.sql.streaming.listener import (
+    QueryIdleEvent,
     QueryProgressEvent,
     QueryTerminatedEvent,
     SinkProgress,
@@ -141,11 +142,31 @@ def test_terminated_carries_name_timestamp_and_error() -> None:
     assert terminated["error_message"] == "kaboom"
 
 
+def test_idle_event_is_recorded_with_name_and_advances_timestamp() -> None:
+    sink = FakeSink()
+    listener = ZerobusStreamingQueryListener(sink=sink)
+
+    listener.onQueryStarted(_started())
+    listener.onQueryIdle(
+        QueryIdleEvent(id=QUERY_ID, runId=RUN_ID, timestamp="2026-10-21T00:05:00Z")
+    )
+    listener.onQueryTerminated(_terminated())
+
+    assert [r["event_type"] for r in sink.records] == ["started", "idle", "terminated"]
+    idle = sink.records[1]
+    assert idle["query_name"] == "agg_fleet_a"
+    assert idle["run_id"] == str(RUN_ID)
+    assert idle["event_timestamp"] == "2026-10-21T00:05:00Z"
+    # Terminated rows report the last time the query was seen, idle included.
+    assert sink.records[-1]["event_timestamp"] == "2026-10-21T00:05:00Z"
+
+
 def test_sink_failure_never_raises_and_still_drains() -> None:
     listener = ZerobusStreamingQueryListener(sink=FakeSink(fail=True))
 
     listener.onQueryStarted(_started())
     listener.onQueryProgress(_progress())
+    listener.onQueryIdle(QueryIdleEvent(id=QUERY_ID, runId=RUN_ID, timestamp="t"))
     listener.onQueryTerminated(_terminated())
 
     assert listener.wait_until_drained([FakeQuery(RUN_ID)], timeout=0.1)

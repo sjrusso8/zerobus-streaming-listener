@@ -2,6 +2,7 @@
 
 One listener instance handles every streaming query in the Spark session, so
 multiple streams all log to the same target table (see the example pipeline).
+It covers every callback Spark exposes: started, progress, idle, and terminated.
 
 The rows it produces match the hybrid schema in ``schema.py``: common KPIs are
 top-level typed columns, while the open-ended parts of a progress event
@@ -24,6 +25,7 @@ from typing import Any, Protocol
 
 from pyspark.sql import Row
 from pyspark.sql.streaming.listener import (
+    QueryIdleEvent,
     QueryProgressEvent,
     QueryStartedEvent,
     QueryTerminatedEvent,
@@ -195,6 +197,28 @@ class ZerobusStreamingQueryListener(StreamingQueryListener):
             )
             return
         self._ingest(record)
+
+    def onQueryIdle(self, event: QueryIdleEvent) -> None:
+        # Since Spark 3.5 a query with no new data posts an idle event (at most
+        # every spark.sql.streaming.noDataProgressEventInterval, default 10s)
+        # instead of a progress event. Without this, an idle stream writes no
+        # rows and looks the same as a dead one.
+        run_id = str(event.runId)
+        with self._cond:
+            state = self._runs.setdefault(run_id, _RunState())
+            state.last_timestamp = event.timestamp
+            name = state.name
+
+        self._ingest(
+            {
+                "event_type": "idle",
+                "query_id": str(event.id),
+                "run_id": run_id,
+                # The event has no name; recover it from the tracked run.
+                "query_name": name,
+                "event_timestamp": event.timestamp,
+            }
+        )
 
     def onQueryTerminated(self, event: QueryTerminatedEvent) -> None:
         # The event has no name/timestamp; recover them from the tracked run.

@@ -86,7 +86,7 @@ Typed columns for common KPIs; `VARIANT` for the columns with varying complex fi
 
 | Column | Type | Notes |
 |--------|------|-------|
-| `event_type` | STRING | `started` / `progress` / `terminated` |
+| `event_type` | STRING | `started` / `progress` / `idle` / `terminated` |
 | `query_id`, `run_id`, `query_name` | STRING | Identity |
 | `event_timestamp` | STRING | ISO-8601 from Spark |
 | `batch_id`, `batch_duration_ms`, `num_input_rows` | BIGINT | Per-batch KPIs |

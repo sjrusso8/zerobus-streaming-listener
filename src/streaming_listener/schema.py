@@ -12,7 +12,7 @@ from __future__ import annotations
 
 # Columns, in table order. Kept as data so the DDL and any docs stay in sync.
 COLUMNS: list[tuple[str, str, str]] = [
-    ("event_type", "STRING", "started | progress | terminated"),
+    ("event_type", "STRING", "started | progress | idle | terminated"),
     ("query_id", "STRING", "Stable streaming query id"),
     ("run_id", "STRING", "Id of this particular run of the query"),
     ("query_name", "STRING", "queryName() of the stream"),
