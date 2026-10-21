@@ -14,27 +14,29 @@
 
 
 # COMMAND ----------
-# MAGIC %pip install dbldatagen pyyaml
-
-# COMMAND ----------
 
 from __future__ import annotations
 
-import os
 import time
 
 import dbldatagen as dg
-import yaml
 from pyspark.sql import SparkSession
 
 # COMMAND ----------
 
-# Load shared config from the single YAML file.
-with open(os.path.join(os.getcwd(), "example_config.yaml")) as f:
-    CFG = yaml.safe_load(f)
+# Config arrives as job parameters (widgets); defaults allow interactive runs.
+dbutils.widgets.text("catalog", "main")
+dbutils.widgets.text("schema", "streaming_monitor")
+dbutils.widgets.text("volume", "raw_landing")
+dbutils.widgets.text("fleets", "fleet_a,fleet_b")
+dbutils.widgets.text("num_batches", "3")
 
-FLEETS = CFG["fleets"]
-VOLUME_PATH = CFG["volume_path"]
+CATALOG = dbutils.widgets.get("catalog")
+SCHEMA = dbutils.widgets.get("schema")
+VOLUME = dbutils.widgets.get("volume")
+FLEETS = [f.strip() for f in dbutils.widgets.get("fleets").split(",") if f.strip()]
+NUM_BATCHES = int(dbutils.widgets.get("num_batches"))
+VOLUME_PATH = f"/Volumes/{CATALOG}/{SCHEMA}/{VOLUME}"
 
 
 def landing_path(fleet: str) -> str:
@@ -84,12 +86,15 @@ def _spec(spark: SparkSession, fleet: str) -> dg.DataGenerator:
 def generate_batch(spark: SparkSession) -> None:
     for fleet in FLEETS:
         df = _spec(spark, fleet).build()
-        (df.repartition(50).write.mode("append").parquet(landing_path(fleet)))
+        df.repartition(50).write.mode("append").parquet(landing_path(fleet))
         print(f"Wrote {ROWS_PER_BATCH} rows for {fleet} -> {landing_path(fleet)}")
+
 
 # COMMAND ----------
 
-# Always on loop to simulate data always arriving
-while True: 
+# Bounded run: land NUM_BATCHES batches so this task finishes and the pipeline
+# has data to drain. Raise num_batches to simulate more arriving telemetry.
+for batch in range(NUM_BATCHES):
     generate_batch(spark)
-    time.sleep(60)
+    if batch < NUM_BATCHES - 1:
+        time.sleep(5)

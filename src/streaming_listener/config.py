@@ -7,7 +7,14 @@ configure": construct one ``ZerobusConfig`` and hand it to the listener.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+
+def _require_env(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise ValueError(f"Required environment variable {name!r} is not set")
+    return value
 
 
 @dataclass(frozen=True)
@@ -23,13 +30,35 @@ class ZerobusConfig:
             ``main.streaming_monitor.query_metrics``.
         client_id: Service-principal OAuth client id.
         client_secret: Service-principal OAuth client secret.
+        reconnect_backoff_s: After the sink fails to open (or loses) its
+            stream, wait this long before trying again. Records arriving in the
+            meantime are dropped instead of blocking the listener bus on a
+            connection attempt per event.
     """
 
     server_endpoint: str
     workspace_url: str
     table_name: str
     client_id: str
-    client_secret: str
+    # repr=False so the secret never shows up in logs / notebook output.
+    client_secret: str = field(repr=False)
+    reconnect_backoff_s: float = 30.0
+
+    def __post_init__(self) -> None:
+        missing = [
+            name
+            for name in ("server_endpoint", "workspace_url", "table_name", "client_id")
+            if not getattr(self, name)
+        ]
+        if not self.client_secret:
+            missing.append("client_secret")
+        if missing:
+            raise ValueError(f"ZerobusConfig is missing required values: {', '.join(missing)}")
+        if self.table_name.count(".") != 2:
+            raise ValueError(
+                "table_name must be fully qualified (catalog.schema.table), "
+                f"got {self.table_name!r}"
+            )
 
     @classmethod
     def from_env(cls, table_name: str | None = None) -> ZerobusConfig:
@@ -49,10 +78,3 @@ class ZerobusConfig:
             client_id=_require_env("ZEROBUS_CLIENT_ID"),
             client_secret=_require_env("ZEROBUS_CLIENT_SECRET"),
         )
-
-
-    def _require_env(name: str) -> str:
-        value = os.environ.get(name)
-        if not value:
-            raise ValueError(f"Required environment variable {name!r} is not set")
-        return value

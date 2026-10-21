@@ -17,23 +17,12 @@
 # MAGIC registered `ZerobusStreamingQueryListener`.
 
 # COMMAND ----------
-# MAGIC %pip install databricks-zerobus-ingest-sdk>=0.1.0 pyyaml
-
-# COMMAND ----------
 
 from __future__ import annotations
 
-import os
-import sys
-
-import yaml
-
-# Make the core package (streaming_listener) importable regardless of how the
-# job launches this file.
-sys.path.insert(0, os.path.join(os.getcwd(), "..", "src"))
-
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
+from pyspark.sql.streaming import StreamingQuery
 from pyspark.sql.types import (
     DoubleType,
     IntegerType,
@@ -43,7 +32,8 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
-# The core reusable pattern:
+# The core reusable pattern, installed on the cluster as a wheel library by the
+# bundle (no sys.path hacking needed).
 from streaming_listener import ZerobusConfig, ZerobusStreamingQueryListener
 
 # COMMAND ----------
@@ -51,25 +41,38 @@ from streaming_listener import ZerobusConfig, ZerobusStreamingQueryListener
 # MAGIC %md
 # MAGIC ## Load configuration
 # MAGIC
-# MAGIC Everything is read from `example_config.yaml`. The Zerobus client secret is
-# MAGIC never stored in the file — it is pulled at runtime from the secret scope named
-# MAGIC in the YAML.
+# MAGIC Config comes from job parameters (surfaced as notebook widgets), fed by the
+# MAGIC bundle's variables. The Zerobus client secret is never a parameter — it is
+# MAGIC pulled at runtime from the secret scope named in `zerobus_secret_scope`.
 
 # COMMAND ----------
 
-with open(os.path.join(os.getcwd(), "example_config.yaml")) as f:
-    CFG = yaml.safe_load(f)
+# Config arrives as job parameters (widgets); defaults allow interactive runs.
+dbutils.widgets.text("catalog", "main")
+dbutils.widgets.text("schema", "streaming_monitor")
+dbutils.widgets.text("volume", "raw_landing")
+dbutils.widgets.text("fleets", "fleet_a,fleet_b")
+dbutils.widgets.text("zerobus_server_endpoint", "")
+dbutils.widgets.text("zerobus_workspace_url", "")
+dbutils.widgets.text("zerobus_client_id", "")
+dbutils.widgets.text("zerobus_secret_scope", "zerobus")
+dbutils.widgets.text("zerobus_client_secret_key", "client_secret")
 
-CATALOG = CFG["catalog"]
-SCHEMA = CFG["schema"]
-VOLUME_PATH = CFG["volume_path"]
-FLEETS = CFG["fleets"]
-METRICS_TABLE = CFG["metrics_table"]
+CATALOG = dbutils.widgets.get("catalog")
+SCHEMA = dbutils.widgets.get("schema")
+VOLUME = dbutils.widgets.get("volume")
+FLEETS = [f.strip() for f in dbutils.widgets.get("fleets").split(",") if f.strip()]
+VOLUME_PATH = f"/Volumes/{CATALOG}/{SCHEMA}/{VOLUME}"
+METRICS_TABLE = f"{CATALOG}.{SCHEMA}.query_metrics"
 
-ZB = CFG["zerobus"]
-CLIENT_ID = ZB["client_id"]
-# The secret lives in a Databricks secret scope, not in the YAML.
-CLIENT_SECRET = dbutils.secrets.get(ZB["secret_scope"], ZB["client_secret_key"])  # noqa: F821
+SERVER_ENDPOINT = dbutils.widgets.get("zerobus_server_endpoint")
+WORKSPACE_URL = dbutils.widgets.get("zerobus_workspace_url")
+CLIENT_ID = dbutils.widgets.get("zerobus_client_id")
+# The secret lives in a Databricks secret scope, never in a parameter.
+CLIENT_SECRET = dbutils.secrets.get(
+    dbutils.widgets.get("zerobus_secret_scope"),
+    dbutils.widgets.get("zerobus_client_secret_key"),
+)
 
 
 def landing_path(fleet: str) -> str:
@@ -86,6 +89,7 @@ def agg_table(fleet: str) -> str:
 
 def checkpoint_path(name: str) -> str:
     return f"{VOLUME_PATH}/_checkpoints/{name}"
+
 
 # COMMAND ----------
 
@@ -142,18 +146,18 @@ def with_iot_observation(df: DataFrame, name: str) -> DataFrame:
         F.round(F.avg("battery_pct"), 2).alias("avg_battery_pct"),
     )
 
+
 # COMMAND ----------
 
 
-def start_fleet(spark: SparkSession, fleet: str):
-    """Start the bronze + aggregation streams for one fleet; return the queries."""
+def start_fleet(spark: SparkSession, fleet: str, queries: list[StreamingQuery]) -> None:
+    """Start the bronze + aggregation streams for one fleet.
+
+    Each query is appended to ``queries`` as soon as it starts, so the caller
+    can still drain and stop it if a later step raises.
+    """
     # --- bronze: raw parquet -> delta ---
-    bronze_stream = (
-        spark.readStream
-        .schema(RAW_SCHEMA)
-        .format("parquet")
-        .load(landing_path(fleet))
-    )
+    bronze_stream = spark.readStream.schema(RAW_SCHEMA).format("parquet").load(landing_path(fleet))
 
     bronze_query = (
         bronze_stream.writeStream.queryName(f"bronze_{fleet}")
@@ -163,6 +167,8 @@ def start_fleet(spark: SparkSession, fleet: str):
         .trigger(availableNow=True)
         .toTable(bronze_table(fleet))
     )
+    queries.append(bronze_query)
+    # The aggregation reads the bronze table, which must exist first.
     bronze_query.awaitTermination()
 
     # --- aggregation: bronze -> windowed metrics, with the observation attached ---
@@ -172,8 +178,7 @@ def start_fleet(spark: SparkSession, fleet: str):
     df_observation = with_iot_observation(df_stream, name="iot_metrics")
 
     agg = (
-        df_observation
-        .withWatermark("reading_ts", "10 minutes")
+        df_observation.withWatermark("reading_ts", "10 minutes")
         .groupBy(
             F.window("reading_ts", "5 minutes").alias("window"),
             F.col("device_id"),
@@ -193,24 +198,28 @@ def start_fleet(spark: SparkSession, fleet: str):
         .trigger(availableNow=True)
         .toTable(agg_table(fleet))
     )
-    return [bronze_query, agg_query]
+    queries.append(agg_query)
+
 
 # COMMAND ----------
 
-# Grant the service principal the permissions it needs on the target table.
-spark.sql(f"GRANT USE CATALOG ON CATALOG {CATALOG} TO `{CLIENT_ID}`").collect()
-spark.sql(f"GRANT USE SCHEMA ON SCHEMA {CATALOG}.{SCHEMA} TO `{CLIENT_ID}`").collect()
-spark.sql(f"GRANT MODIFY, SELECT ON TABLE {METRICS_TABLE} TO `{CLIENT_ID}`").collect()
+# MAGIC %md
+# MAGIC ## Run the streams
+# MAGIC
+# MAGIC Registration, the run, and cleanup live in one cell so the `finally` always
+# MAGIC runs: even when a query fails, its `terminated` event (with the error) is
+# MAGIC delivered and flushed to the metrics table, and the listener is removed so
+# MAGIC re-running the cell doesn't register a duplicate.
 
 # COMMAND ----------
 
 spark = SparkSession.builder.getOrCreate()
 
 # Register the reusable listener ONCE; it captures every query below. All values
-# come from example_config.yaml; the secret comes from the secret scope.
+# come from job parameters; the secret comes from the secret scope.
 config = ZerobusConfig(
-    server_endpoint=ZB["server_endpoint"],
-    workspace_url=ZB["workspace_url"],
+    server_endpoint=SERVER_ENDPOINT,
+    workspace_url=WORKSPACE_URL,
     table_name=METRICS_TABLE,
     client_id=CLIENT_ID,
     client_secret=CLIENT_SECRET,
@@ -220,16 +229,31 @@ listener = ZerobusStreamingQueryListener(config)
 spark.streams.addListener(listener)
 print(f"Registered ZerobusStreamingQueryListener -> {METRICS_TABLE}")
 
-streams = []
-for fleet in FLEETS:
-    streams.append(start_fleet(spark, fleet))
+streams: list[StreamingQuery] = []
+try:
+    for fleet in FLEETS:
+        start_fleet(spark, fleet, streams)
 
-streams
+    # Every query uses trigger(availableNow=True), so wait for each to finish
+    # (not awaitAnyTermination, which returns after just the first one).
+    for q in streams:
+        q.awaitTermination()
+finally:
+    # On failure, stop whatever is still running so its terminated event fires.
+    for q in streams:
+        if q.isActive:
+            q.stop()
 
-# COMMAND ----------
+    # Listener callbacks are asynchronous: wait until every query's events have
+    # actually been delivered before closing, or the final progress events are lost.
+    if not listener.wait_until_drained(streams, timeout=120):
+        print("WARNING: timed out waiting for listener events; the last ones may be missing")
 
-spark.streams.awaitAnyTermination()
-
+    # Unregister before closing so no event arrives at a closed sink, then flush
+    # and close so all queued records are durably committed. Best-effort and
+    # never raises: a metrics-sink problem must not mask the pipeline's result.
+    spark.streams.removeListener(listener)
+    listener.close()
 
 # COMMAND ----------
 

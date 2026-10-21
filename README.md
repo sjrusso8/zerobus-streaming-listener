@@ -27,6 +27,7 @@ Create the target table once (DDL lives in `streaming_listener.schema`):
 
 ```python
 from streaming_listener.schema import create_table_ddl
+
 spark.sql(create_table_ddl("<catalog>.<schema>.query_metrics"))
 ```
 
@@ -45,10 +46,39 @@ config = ZerobusConfig(
 )
 # or: ZerobusConfig.from_env(table_name="...")  # reads ZEROBUS_* env vars / secrets
 
-spark.streams.addListener(ZerobusStreamingQueryListener(config))
+listener = ZerobusStreamingQueryListener(config)
+spark.streams.addListener(listener)
 
-# Create a readStream and results are sent to the metrics table
+queries = [...]  # start your streams; every query's events go to the metrics table
+
+# Before the driver exits: listener callbacks are async, so wait for each query's
+# terminated event to be delivered, then unregister and flush/close the sink.
+# Do this in a `finally` so a failed query's error event is still written.
+try:
+    for q in queries:
+        q.awaitTermination()
+finally:
+    listener.wait_until_drained(queries)
+    spark.streams.removeListener(listener)
+    listener.close()
 ```
+
+The service principal needs `USE CATALOG`, `USE SCHEMA`, and `MODIFY, SELECT` on the
+metrics table (see `notebooks/setup_resources.py`).
+
+### Failure behavior
+
+Metrics are best-effort and never break the streaming query:
+
+- Records are serialized with `allow_nan=False`. NaN/Infinity values are converted to
+  `null` everywhere, including fields nested in the `VARIANT` payloads. Spark reports
+  rows-per-second as Infinity/NaN for zero-duration batches, and Zerobus rejects that JSON.
+- If an ingest fails, the sink recreates the Zerobus stream once (carrying over
+  unacknowledged records) and retries. If the stream can't be opened (for example bad
+  credentials or missing grants), the sink logs the error and drops records for
+  `ZerobusConfig.reconnect_backoff_s` seconds (default 30) instead of retrying on every
+  event and stalling Spark's single-threaded listener bus.
+- `close()` flushes, then closes, and never raises. Records that arrive after close are dropped.
 
 ### Metrics table schema
 
@@ -71,15 +101,51 @@ fields as JSON with `RecordType.JSON` (no proto-compile step).
 
 | Path | What it is |
 |------|-----------|
-| `src/streaming_listener/` | **Core reusable pattern** — the listener, Zerobus sink, config, and metrics-table schema. Packaged as a wheel. |
-| `example/` | Self-contained IoT example + Databricks Asset Bundle (pipeline notebooks, config, dashboard, and `databricks.yml`). See [`example/README.md`](example/README.md). |
+| `src/streaming_listener/` | **Core reusable pattern** — the listener, Zerobus sink, config, and metrics-table schema. Packaged as a wheel (build standalone with `uv build --wheel`). |
+| `tests/` | Unit tests for the listener and sink (fake sink / fake SDK, no cluster needed). |
+| `notebooks/` | Runnable IoT example: `setup_resources.py`, `generate_data.py`, `pipeline.py`. |
+| `dashboard/` | AI/BI (Lakeview) dashboard over the metrics table. |
+| `resources/` | Bundle resources: the streaming job (`streaming.job.yml`) and the dashboard + SQL warehouse (`dashboard.yml`). |
+| `databricks.yml` | Databricks Asset Bundle: variables, the listener wheel artifact, and the dev target. |
+| `BUG_LIST.md` | Defects found getting metrics to land, and their fixes. |
 
-## Example
+## Run the example (Databricks Asset Bundle)
 
-A complete, runnable example lives under [`example/`](example/README.md)
+The bundle builds the wheel, deploys the 3-task job, the dashboard, and a small
+serverless SQL warehouse for the dashboard, then runs the job:
+
+```bash
+# 1. Put the service-principal OAuth secret in a scope (once):
+databricks secrets create-scope zerobus
+databricks secrets put-secret zerobus client_secret
+
+# 2. Point the bundle at your workspace: override the databricks.yml variables
+#    (catalog, zerobus_server_endpoint, zerobus_workspace_url, zerobus_client_id, ...)
+#    with --var or a target `variables:` block, then:
+databricks bundle validate -t dev
+databricks bundle deploy -t dev
+databricks bundle run streaming_query_monitor -t dev
+```
+
+The job runs `setup → generate → pipeline` on a single-node **classic** cluster
+(the Zerobus SDK can't install on serverless). `setup` creates the schema, volume, and
+metrics table, and grants the service principal access to the table. `generate` lands
+`num_batches` batches of fake telemetry. `pipeline` registers the listener and processes
+the batches, and the listener sends query metrics to `<catalog>.<schema>.query_metrics`
+via Zerobus. The dashboard reads that table, using the bundle's `catalog`/`schema` through
+`dataset_catalog` / `dataset_schema`.
+
+The aggregation stream attaches a `df.observe("iot_metrics", ...)` (see
+`with_iot_observation` in `notebooks/pipeline.py`) with data-quality metrics and value
+aggregates. These land in `observed_metrics`, keyed by alias (e.g.
+`observed_metrics:iot_metrics:row_count`).
+
+Config flows from bundle **variables** to job **parameters** to notebook **widgets**,
+so you don't edit anything inside the notebooks. The client secret is never a
+parameter. The notebook reads it at runtime from the `zerobus` secret scope.
 
 ## Tooling
 
-- **uv** for Python: `uv build --wheel`, `uv run ...`.
+- **uv** for Python: `uv build --wheel`, `uv run --group dev pytest`.
 - **ruff** for lint/format: `uvx ruff format . && uvx ruff check .`.
-- **basedpyright** for types: `uvx basedpyright src example`.
+- **basedpyright** for types: `uvx basedpyright` (checks `src` and `tests`).

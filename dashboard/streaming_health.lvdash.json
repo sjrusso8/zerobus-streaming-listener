@@ -21,7 +21,7 @@
         "  CAST(observed_metrics:iot_metrics:avg_temp_c AS DOUBLE) AS obs_avg_temp_c, ",
         "  CAST(observed_metrics:iot_metrics:max_temp_c AS DOUBLE) AS obs_max_temp_c, ",
         "  CAST(observed_metrics:iot_metrics:avg_humidity_pct AS DOUBLE) AS obs_avg_humidity ",
-        "FROM streaming_monitor.query_metrics ",
+        "FROM query_metrics ",
         "WHERE event_type = 'progress'"
       ]
     },
@@ -37,7 +37,7 @@
         "  to_timestamp(event_timestamp) AS event_time, ",
         "  error_class, ",
         "  error_message ",
-        "FROM streaming_monitor.query_metrics ",
+        "FROM query_metrics ",
         "WHERE event_type IN ('started', 'terminated') ",
         "ORDER BY event_time"
       ]
